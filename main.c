@@ -82,10 +82,11 @@ static void handle_stop(int sig) {
     g_stop = 1;
 }
 
-static int64_t now_ms(void) {
+static int64_t monotonic_ms(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
-        return 0;
+        perror("clock_gettime");
+        exit(EXIT_FAILURE);
     }
     return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
 }
@@ -453,7 +454,7 @@ int main(int argc, char **argv) {
     int exit_code = 0;
 
     while (!g_stop) {
-        int64_t t_ms = now_ms();
+        int64_t t_ms = monotonic_ms();
         int timeout_ms = -1;
         int nfds = 0;
 
@@ -507,7 +508,7 @@ int main(int argc, char **argv) {
             continue;
         }
 
-        t_ms = now_ms();
+        t_ms = monotonic_ms();
         for (int p = 1; p < nfds; p++) {
             if (pfds[p].revents == 0) {
                 continue;
