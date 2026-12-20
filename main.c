@@ -31,11 +31,13 @@ static const char HTTP_PREFIX[] = "HTTP/1.";
 
 static const char RESP_204[] =
     "HTTP/1.1 204 No Content\r\n"
+    "Cache-Control: no-store\r\n"
     "Connection: close\r\n"
     "\r\n";
 
 static const char RESP_404[] =
     "HTTP/1.1 404 Not Found\r\n"
+    "Cache-Control: no-store\r\n"
     "Content-Length: 0\r\n"
     "Connection: close\r\n"
     "\r\n";
