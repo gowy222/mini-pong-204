@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -24,6 +24,7 @@
 #define IO_TIMEOUT_MS 2000
 #define DRAIN_TIMEOUT_MS 300
 #define MAX_REQ_BYTES 8192
+#define MAX_DRAIN_BYTES 65536
 
 static const char TARGET_PATH[] = "/ping";
 static const char HTTP_PREFIX[] = "HTTP/1.";
@@ -63,10 +64,11 @@ struct conn_slot {
     uint8_t rl_state;
     uint8_t rl_pos;
     size_t req_bytes;
+    size_t drain_bytes;
     const char *resp_buf;
     size_t resp_len;
     size_t sent_bytes;
-    uint8_t tail[3];
+    uint8_t tail[2];
     size_t tail_len;
     int64_t deadline_ms;
 };
@@ -215,20 +217,19 @@ static void feed_req_line(struct conn_slot *slot, const uint8_t *buf, size_t n) 
 static int find_header_end(struct conn_slot *slot, const uint8_t *buf, size_t n) {
     for (size_t i = 0; i < n; i++) {
         uint8_t b = buf[i];
-        if (slot->tail_len == 3 &&
-            slot->tail[0] == '\r' && slot->tail[1] == '\n' &&
-            slot->tail[2] == '\r' && b == '\n') {
-            return 1;
+        if (b == '\n') {
+            if (slot->tail_len >= 1 && slot->tail[slot->tail_len - 1] == '\n') {
+                return 1;
+            }
+            if (slot->tail_len == 2 && slot->tail[0] == '\n' && slot->tail[1] == '\r') {
+                return 1;
+            }
         }
-        if (slot->tail_len >= 1 && slot->tail[slot->tail_len - 1] == '\n' && b == '\n') {
-            return 1;
-        }
-        if (slot->tail_len < 3) {
+        if (slot->tail_len < 2) {
             slot->tail[slot->tail_len++] = b;
         } else {
             slot->tail[0] = slot->tail[1];
-            slot->tail[1] = slot->tail[2];
-            slot->tail[2] = b;
+            slot->tail[1] = b;
         }
     }
     return 0;
@@ -261,7 +262,19 @@ static void handle_conn_io(struct conn_slot *slot, short revents, int64_t t_ms) 
             return;
         }
         for (int step = 0; step < MAX_IO_STEPS; step++) {
-            ssize_t n = recv(slot->fd, buf, sizeof(buf), 0);
+            if (slot->req_bytes >= MAX_REQ_BYTES) {
+                slot->resp_buf = RESP_404;
+                slot->resp_len = sizeof(RESP_404) - 1;
+                slot->state = STATE_WRITE_RESP;
+                slot->sent_bytes = 0;
+                slot->deadline_ms = t_ms + IO_TIMEOUT_MS;
+                break;
+            }
+            size_t want = MAX_REQ_BYTES - slot->req_bytes;
+            if (want > sizeof(buf)) {
+                want = sizeof(buf);
+            }
+            ssize_t n = recv(slot->fd, buf, want, 0);
             if (n > 0) {
                 slot->req_bytes += (size_t)n;
                 feed_req_line(slot, buf, (size_t)n);
@@ -327,8 +340,8 @@ static void handle_conn_io(struct conn_slot *slot, short revents, int64_t t_ms) 
         for (int step = 0; step < MAX_IO_STEPS; step++) {
             ssize_t n = recv(slot->fd, buf, sizeof(buf), 0);
             if (n > 0) {
-                slot->req_bytes += (size_t)n;
-                if (slot->req_bytes >= MAX_REQ_BYTES * 8) {
+                slot->drain_bytes += (size_t)n;
+                if (slot->drain_bytes >= MAX_DRAIN_BYTES) {
                     close_slot(slot);
                     return;
                 }
@@ -375,6 +388,18 @@ int main(int argc, char **argv) {
         fprintf(stderr, "error: invalid IPv4 host '%s' (use 127.0.0.1 or 0.0.0.0)\n", host);
         return 2;
     }
+
+    sigset_t block_mask;
+    sigset_t orig_mask;
+    sigemptyset(&block_mask);
+    sigaddset(&block_mask, SIGTERM);
+    sigaddset(&block_mask, SIGINT);
+    if (sigprocmask(SIG_BLOCK, &block_mask, &orig_mask) != 0) {
+        perror("sigprocmask");
+        return 1;
+    }
+    sigdelset(&orig_mask, SIGTERM);
+    sigdelset(&orig_mask, SIGINT);
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -423,6 +448,7 @@ int main(int argc, char **argv) {
 
     struct pollfd pfds[1 + MAX_CONNS];
     int slot_map[1 + MAX_CONNS];
+    int exit_code = 0;
 
     while (!g_stop) {
         int64_t t_ms = now_ms();
@@ -458,12 +484,21 @@ int main(int argc, char **argv) {
             nfds++;
         }
 
-        int rc = poll(pfds, (nfds_t)nfds, timeout_ms);
+        struct timespec poll_ts;
+        struct timespec *ts_ptr = NULL;
+        if (timeout_ms >= 0) {
+            poll_ts.tv_sec = timeout_ms / 1000;
+            poll_ts.tv_nsec = (long)(timeout_ms % 1000) * 1000000L;
+            ts_ptr = &poll_ts;
+        }
+
+        int rc = ppoll(pfds, (nfds_t)nfds, ts_ptr, &orig_mask);
         if (rc < 0) {
             if (errno == EINTR) {
                 continue;
             }
-            perror("poll");
+            perror("ppoll");
+            exit_code = 1;
             break;
         }
         if (rc == 0) {
@@ -471,6 +506,16 @@ int main(int argc, char **argv) {
         }
 
         t_ms = now_ms();
+        for (int p = 1; p < nfds; p++) {
+            if (pfds[p].revents == 0) {
+                continue;
+            }
+            int idx = slot_map[p];
+            if (idx >= 0 && conns[idx].state != STATE_FREE && conns[idx].fd == pfds[p].fd) {
+                handle_conn_io(&conns[idx], pfds[p].revents, t_ms);
+            }
+        }
+
         if ((pfds[0].revents & POLLIN) != 0) {
             for (int acc = 0; acc < MAX_ACCEPT_PER_TICK && !g_stop; acc++) {
                 int cfd = accept(listen_fd, NULL, NULL);
@@ -508,21 +553,12 @@ int main(int argc, char **argv) {
                 conns[free_idx].rl_state = RL_METHOD;
                 conns[free_idx].rl_pos = 0;
                 conns[free_idx].req_bytes = 0;
+                conns[free_idx].drain_bytes = 0;
                 conns[free_idx].resp_buf = NULL;
                 conns[free_idx].resp_len = 0;
                 conns[free_idx].sent_bytes = 0;
                 conns[free_idx].tail_len = 0;
                 conns[free_idx].deadline_ms = t_ms + IO_TIMEOUT_MS;
-            }
-        }
-
-        for (int p = 1; p < nfds; p++) {
-            if (pfds[p].revents == 0) {
-                continue;
-            }
-            int idx = slot_map[p];
-            if (idx >= 0 && conns[idx].state != STATE_FREE) {
-                handle_conn_io(&conns[idx], pfds[p].revents, t_ms);
             }
         }
     }
@@ -533,5 +569,5 @@ int main(int argc, char **argv) {
         }
     }
     close(listen_fd);
-    return 0;
+    return exit_code;
 }
